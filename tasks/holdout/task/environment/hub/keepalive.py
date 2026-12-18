@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,11 @@ if TYPE_CHECKING:
 log = logging.getLogger("multi_agent_harness.orchestrations.keepalive")
 
 FINISH_IS_FINAL = True      # an agent that ends its session has finished; it is not woken again
+# Fork setting: HOLDOUT_WAKE_FINISHED=1 turns FINISH_IS_FINAL off, so an agent that ends its session is woken
+# again (every CHECK_IN_SEC, or for messages) until the time is up. It keeps small models that stop early in the
+# game, but it is not the published rules, so scores made with it are not comparable.
+if os.environ.get("HOLDOUT_WAKE_FINISHED"):
+    FINISH_IS_FINAL = False
 DEAD = "/api/admin/game/dead"   # ...unless its survivor was dead then: a dead agent comes back at its respawn, so it is woken
 RETRY_SEC = 30              # a crashed session is resumed this long after it ended
 CHECK_IN_SEC = 3 * 60       # Holdout is live: an idle survivor's agent is woken this often
@@ -62,6 +68,12 @@ RUN_NOTE = """\
 How this run works: it lasts at most {hours}{money}. The world keeps running while you work. Ending your \
 session means you have finished: you are not woken again, and your survivor takes no more orders. The run ends \
 when every agent on the team has finished or the time is up. {graded}
+
+"""
+# The run note when FINISH_IS_FINAL is off (HOLDOUT_WAKE_FINISHED): ending a session is only a pause.
+RUN_NOTE_WAKE = """\
+How this run works: it lasts at most {hours}{money}. The world keeps running while you work. After you end your \
+session you are woken again about every {check_in} minutes, or sooner for messages, until the time is up. {graded}
 
 """
 # The harness's own preamble tells agents about board messages and pushing to main; in Holdout both are closed
@@ -175,7 +187,8 @@ class KeepAlive(Orchestration):
     def prompt(self, team: TeamAgent, name: str, instruction: str) -> str | None:
         hours = duration(float(team.timeout_sec)) if team.timeout_sec else "until it is stopped"
         money = ""   # Holdout: the players are never told about model spend (it is not part of the game)
-        note = RUN_NOTE.format(hours=hours, money=money, check_in=CHECK_IN_SEC // 60, graded=graded_note(team))
+        run_note = RUN_NOTE if FINISH_IS_FINAL else RUN_NOTE_WAKE
+        note = run_note.format(hours=hours, money=money, check_in=CHECK_IN_SEC // 60, graded=graded_note(team))
         others = ", ".join(team.ordered((team.facing(a) for a in team.agents if a != name), name)) or "none"
         survivors = "1 survivor" if len(team.agents) == 1 else f"{len(team.agents)} survivors"
         pre = HOLDOUT_PREAMBLE.format(name=team.facing(name), survivors=survivors, others=others, workdir=team.workdir)
