@@ -29,8 +29,12 @@ jobs:
       - name: Build holdout's own image
         run: docker build -t holdout-base tasks/holdout/task/environment
 
+      # The source label links the new image to this repository; without it the registry refuses the push
       - name: Add Node.js and Codex
-        run: docker build -t ghcr.io/fedorba/holdout-env:latest tasks/holdout/prebuilt
+        run: |
+          docker build -t ghcr.io/fedorba/holdout-env:latest \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            tasks/holdout/prebuilt
 
       - name: Publish
         run: docker push ghcr.io/fedorba/holdout-env:latest
