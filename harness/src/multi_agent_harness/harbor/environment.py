@@ -168,7 +168,13 @@ def is_separate_verifier(environment_dir: Any, session_id: Any) -> bool:
 
 def docker_bridge_gateway() -> str:
     """The default bridge network's IPv4 gateway (docker network inspect bridge), else 172.17.0.1.
-    Never an unspecified address such as 0.0.0.0."""
+    Never an unspecified address such as 0.0.0.0.
+    MULTI_AGENT_HARNESS_DOCKER_HUB_IP overrides it. Rootless podman needs this: its bridge gateway
+    exists only inside podman's own network, so the host cannot open a port there. The host's own
+    address works instead, and containers can still reach it."""
+    override = os.environ.get("MULTI_AGENT_HARNESS_DOCKER_HUB_IP", "").strip()
+    if override:
+        return override
     configs: list = []
     try:
         import docker
