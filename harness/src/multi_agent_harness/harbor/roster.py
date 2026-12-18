@@ -19,6 +19,7 @@ hands them out to its agents before any sandbox exists, so counts that don't fit
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -40,6 +41,11 @@ class Group:
 
     @property
     def short_model(self) -> str | None:
+        """The model name the CLI is given: without its provider/ prefix, unless
+        MULTI_AGENT_HARNESS_KEEP_MODEL_PREFIX is set. A gateway such as OpenRouter names its models
+        with the prefix (openai/gpt-5-nano) and needs it; the proxy still prices them without it."""
+        if self.model and os.environ.get("MULTI_AGENT_HARNESS_KEEP_MODEL_PREFIX"):
+            return self.model
         return self.model.split("/")[-1] if self.model else None
 
 
