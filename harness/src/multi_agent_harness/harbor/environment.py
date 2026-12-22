@@ -558,6 +558,10 @@ class TeamEnvironment(BaseEnvironment):
             proxy_env["PROXY_CODEX_LOGINS"] = ":".join(paths)
         if self.agent_budget_usd is not None:
             proxy_env["PROXY_AGENT_BUDGET_USD"] = str(self.agent_budget_usd)
+        # Fork setting: fields the proxy adds to every openai-route request body, e.g. OpenRouter's provider choice
+        extra_body = os.environ.get("MULTI_AGENT_HARNESS_PROXY_EXTRA_BODY", "").strip()
+        if extra_body:
+            proxy_env["PROXY_EXTRA_BODY"] = extra_body
         for var, value in self.service_limits.items():
             (board_env if var.startswith("BOARD_") else proxy_env)[var] = value
         git_tokens = {n: hashlib.sha256(t.encode()).hexdigest() for n, t in self.team_git_tokens.items()}

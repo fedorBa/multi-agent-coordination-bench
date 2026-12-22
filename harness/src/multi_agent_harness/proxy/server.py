@@ -12,6 +12,8 @@ Config is all environment so a Harbor environment can start it with one command:
   PROXY_ANTHROPIC_UPSTREAM, PROXY_OPENAI_UPSTREAM, PROXY_GEMINI_UPSTREAM
                             upstream base URLs (default the providers' own APIs)
   PROXY_UPSTREAM_HEADERS    optional JSON object of extra upstream headers; "{agent}" becomes the agent's name
+  PROXY_EXTRA_BODY          fork: optional JSON object added to the body of every openai-route request, for a gateway's
+                            own fields, e.g. {"provider": {"only": ["wafer"]}} to keep OpenRouter on one provider
   PROXY_MODEL_MAP           optional JSON file {name an agent sends: model it is billed as}, for gateway aliases
   PROXY_CODEX_LOGINS        optional Codex auth.json paths (os.pathsep separated): the openai route then
                             goes to the ChatGPT backend on those subscription logins (subscription.py)
@@ -102,8 +104,9 @@ class Proxy:
                  api_keys: dict | None = None, transport: httpx.AsyncBaseTransport | None = None,
                  upstream_headers: dict | None = None, model_map: dict | None = None,
                  rate_per_sec: float = 4.0, rate_burst: float = 20, max_concurrent: int = 12,
-                 subscription: Logins | None = None):
+                 subscription: Logins | None = None, extra_body: dict | None = None):
         self.admin_token = admin_token
+        self.extra_body = dict(extra_body or {})  # fork: added to every openai-route request body
         self.budget_usd = budget_usd
         self.agent_budget_usd = agent_budget_usd
         self.log_path = Path(log_path)
@@ -311,6 +314,10 @@ class Proxy:
             if not opts.get("include_usage"):  # otherwise a streamed chat call would go unmetered
                 body["stream_options"] = {**opts, "include_usage": True}
                 raw = json.dumps(body).encode()
+        # Fork: a gateway's own fields (PROXY_EXTRA_BODY), such as OpenRouter's provider choice
+        if provider == "openai" and self.extra_body:
+            body |= self.extra_body
+            raw = json.dumps(body).encode()
 
         headers = {"content-type": "application/json", "accept-encoding": "identity"}
         if accept := request.headers.get("accept"):
@@ -448,6 +455,7 @@ def build_app(proxy: Proxy | None = None) -> FastAPI:
             if os.environ.get("PROXY_MODEL_MAP") else None,
             subscription=Logins(os.environ["PROXY_CODEX_LOGINS"].split(os.pathsep))
             if os.environ.get("PROXY_CODEX_LOGINS") else None,
+            extra_body=json.loads(os.environ.get("PROXY_EXTRA_BODY") or "{}"),
             **limits,
         )
 

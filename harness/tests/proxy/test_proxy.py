@@ -301,3 +301,16 @@ async def test_gemini_key_swap_and_metering(tmp_path):
     flash = Pricing.load()
     assert flash.lookup("gemini", "gemini-3.8-flash", date(2026, 12, 31))["input"] == 0.75
     assert flash.lookup("gemini", "gemini-3.8-flash", date(2027, 1, 1))["input"] == 1.5
+
+
+async def test_extra_body_added_to_openai_requests(env):
+    # Fork: PROXY_EXTRA_BODY, e.g. OpenRouter's provider choice, reaches the upstream in every openai-route body
+    make, seen, _ = env
+    _, client = make(extra_body={"provider": {"only": ["wafer"]}})
+    key = await register(client)
+    r = await client.post("/openai/v1/responses", json={"model": "moonshotai/kimi-k3.1-pro", "input": "hi"},
+                          headers={"authorization": f"Bearer {key}"})
+    assert r.status_code == 200
+    sent = json.loads(seen[-1].content)
+    assert sent["provider"] == {"only": ["wafer"]}
+    assert sent["model"] == "moonshotai/kimi-k3.1-pro"
