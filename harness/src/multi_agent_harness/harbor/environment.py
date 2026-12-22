@@ -23,6 +23,12 @@ roster.py) only the Claude Code agents get that host, and the hub keeps the Code
 Policies map onto the SDK's NetworkPolicy, and every switch is then checked from inside the
 sandboxes and fails closed.
 
+Docker has no allow-lists, so there a restricted policy runs public (warned and ledgered), unless
+MULTI_AGENT_HARNESS_PODMAN names the podman command that runs the containers (a fork setting, for
+rootless podman). Then every agent gets firewall rules from the host instead (_set_firewall): only
+loopback and the hub's address and port stay reachable. The hub stays public, and the usual check
+from inside each agent proves the rules hold.
+
 Secrets (API keys, subscription logins, admin tokens, git tokens, the hub's access headers) reach
 the hub as root-only files uploaded through the filesystem API, never in a command string, sandbox
 env or log line.
@@ -53,6 +59,7 @@ import os
 import secrets
 import shlex
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -81,6 +88,7 @@ from .sandbox import (
     append_ledger,
     backend_network_modes,
     capabilities_for,
+    docker_container,
     TTL_MARGIN_MIN,
     task_timeout,
     ttl_for,
@@ -233,6 +241,8 @@ class TeamEnvironment(BaseEnvironment):
         self.gpu_type = self.team_gpu_plan["gpu_type"]
         self.backend = str(backend).lower()
         backend_network_modes(self.backend)  # unknown backend fails before anything starts
+        # On Docker: the podman command whose containers get firewall rules (see _set_firewall), or ""
+        self.podman = os.environ.get("MULTI_AGENT_HARNESS_PODMAN", "").strip() if self.backend == "docker" else ""
         if self.n_gpus and self.backend != "daytona":
             raise ValueError("n_gpus > 0 currently requires backend=daytona")
         if self.n_gpus:
@@ -670,6 +680,9 @@ class TeamEnvironment(BaseEnvironment):
         ledgered per requested mode. Everything else, and public on Docker, is used as given."""
         if self.backend != "docker" or policy.network_mode == NetworkMode.PUBLIC:
             return policy
+        if self.podman:
+            # The sandboxes stay public; _set_firewall restricts the agents instead (_agents_enforced)
+            return NetworkPolicy()
         mode = policy.network_mode.value
         if not self._docker_open_warned:
             self._docker_open_warned = set()
@@ -682,27 +695,61 @@ class TeamEnvironment(BaseEnvironment):
                          allowed_hosts=list(policy.allowed_hosts), applied="public")
         return NetworkPolicy()
 
+    def _agents_enforced(self, policy: NetworkPolicy) -> NetworkPolicy:
+        """The policy the agents run under for `policy`: with the firewall (MULTI_AGENT_HARNESS_PODMAN),
+        the one asked for; otherwise what _enforced gives."""
+        return policy if self.podman else self._enforced(policy)
+
+    async def _set_firewall(self, agent: SandboxMember, closed: bool) -> None:
+        """Firewall rules on an agent's container, set from the host: `podman unshare nsenter` into the
+        container's network, then iptables. Closed allows only loopback and the hub's address and port
+        (where the hub's gateway is published) and drops everything else; open removes the rules.
+        Podman containers don't get the network-admin capability, so an agent can't change them, even
+        as root. Any failed command raises (fails closed)."""
+        container = docker_container(agent.sb)
+        await asyncio.to_thread(container.reload)
+        pid = container.attrs["State"]["Pid"]
+        hub = urlparse(self.team_hub_url)
+        iptables = shlex.split(self.podman) + ["unshare", "nsenter", "-t", str(pid), "-n", "iptables"]
+        # Start from no rules
+        rules = [["-F", "OUTPUT"]]
+        if closed:
+            rules += [["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"],
+                      ["-A", "OUTPUT", "-p", "tcp", "-d", hub.hostname, "--dport", str(hub.port), "-j", "ACCEPT"],
+                      ["-A", "OUTPUT", "-j", "DROP"]]
+        for rule in rules:
+            r = await asyncio.to_thread(subprocess.run, iptables + rule, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"{agent.name}: firewall rule `iptables {' '.join(rule)}` failed "
+                                   f"(exit {r.returncode}): {r.stderr[-300:]}")
+        self._ledger(event="docker_firewall", name=agent.name, closed=closed, hub=f"{hub.hostname}:{hub.port}")
+
     async def _apply(self, policy: NetworkPolicy) -> None:
-        """Put `policy` (as _enforced has it) on every sandbox, then check it from inside each one. Fails
-        closed: any error leaves the caller with an exception."""
+        """Put `policy` (as _enforced has it) on every sandbox, and the agents' firewall when it is on,
+        then check it from inside each one. Fails closed: any error leaves the caller with an exception."""
+        agents_policy = self._agents_enforced(policy)
         policy = self._enforced(policy)
         self._verified_policy = None
-        hub_p, agent_p = self.hub_policy(policy), self.agent_policy(policy)
+        hub_p, agent_p = self.hub_policy(policy), self.agent_policy(agents_policy)
         await asyncio.gather(self.hub.set_network_policy(hub_p),
                              *(self._on_agent(a, "set_network", a.set_network_policy(self.agent_policy(policy, a.name)))
                                for a in self._live_agents()))
+        if self.podman:
+            closed = agents_policy.network_mode != NetworkMode.PUBLIC
+            await asyncio.gather(*(self._on_agent(a, "firewall", self._set_firewall(a, closed))
+                                   for a in self._live_agents()))
         await asyncio.gather(self._verify_hub(policy),
-                             *(self._on_agent(a, "verify_network", self._verify_agent(a, policy))
+                             *(self._on_agent(a, "verify_network", self._verify_agent(a, agents_policy))
                                for a in self._live_agents()))
-        self._verified_policy = policy
-        self._ledger(network=policy.network_mode.value, allowed_hosts=list(policy.allowed_hosts),
+        self._verified_policy = agents_policy
+        self._ledger(network=agents_policy.network_mode.value, allowed_hosts=list(agents_policy.allowed_hosts),
                      agents=agent_p.network_mode.value, agent_hosts=list(agent_p.allowed_hosts),
                      hub=hub_p.network_mode.value, hub_hosts=list(hub_p.allowed_hosts))
 
     async def verify_agent_network(self) -> NetworkPolicy:
         """The policy in force for agents, checked from inside each agent sandbox (skipped when
         the last switch already checked it). TeamAgent calls this before writing tokens."""
-        policy = self._enforced(self.network_policy)
+        policy = self._agents_enforced(self.network_policy)
         if self._verified_policy != policy:
             await asyncio.gather(*(self._on_agent(a, "verify_network", self._verify_agent(a, policy))
                                    for a in self._live_agents()))

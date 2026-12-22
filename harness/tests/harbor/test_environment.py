@@ -830,6 +830,66 @@ async def test_docker_defaults_publish_the_hub_on_the_bridge_and_run_no_network_
     assert envmod.DOCKER_BRIDGE_GATEWAY == "172.17.0.1"
 
 
+async def test_docker_firewall_keeps_agents_to_the_hub(tmp_path, monkeypatch, client, caplog):
+    """With MULTI_AGENT_HARNESS_PODMAN, a restricted policy on Docker closes each agent with iptables
+    rules set from the host (podman unshare nsenter), the check from inside proves it, and public opens it."""
+    import multi_agent_harness.harbor.environment as envmod
+    monkeypatch.setenv("MULTI_AGENT_HARNESS_PODMAN", "podman --root=/staging/1/podman")
+    # Docker's hub URL is the published port on the host's address
+    monkeypatch.setattr(FakeSandbox, "expose_port", lambda self, port: asyncio.sleep(
+        0, ExposedPort(port=port, url="http://10.0.0.5:46605", headers={})))
+    # Each sandbox's container: its process ID leads the fake iptables back to the sandbox
+    sandboxes = {}
+
+    def container(sb):
+        pid = 1000 + len(sandboxes)
+        sandboxes.setdefault(sb.id, (pid, sb))
+        return SimpleNamespace(reload=lambda: None, attrs={"State": {"Pid": sandboxes[sb.id][0]}})
+
+    monkeypatch.setattr(envmod, "docker_container", lambda member_sb: container(member_sb))
+    # The fake iptables: the drop rule leaves only the hub reachable, a flush opens everything again
+    commands = []
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        if "nsenter" not in cmd:
+            return real_run(cmd, **kw)
+        commands.append(cmd)
+        sb = next(sb for pid, sb in sandboxes.values() if str(pid) == cmd[cmd.index("-t") + 1])
+        rule = cmd[cmd.index("iptables") + 1:]
+        if rule == ["-F", "OUTPUT"]:
+            sb.net = SdkPolicy("public")
+        if rule == ["-A", "OUTPUT", "-j", "DROP"]:
+            sb.net = SdkPolicy("allowlist", domains=("10.0.0.5",))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(envmod.subprocess, "run", run)
+    env = make_env(tmp_path, n=2, backend="docker", network_policy=NO_NET, phase_network_policies=[NO_NET])
+    with caplog.at_level(logging.WARNING):
+        await env.start(force_build=False)
+        await env.set_network_policy(NO_NET)
+        assert await env.verify_agent_network() == NO_NET
+    hub, *kids = client.created
+    # The sandboxes themselves stay public; only the agents get rules, and the hub stays open
+    assert all(sb.spec["network"] == SdkPolicy("public") for sb in client.created)
+    assert hub.id not in sandboxes and all(sb.net.mode == "allowlist" for sb in kids)
+    assert commands[0][:5] == ["podman", "--root=/staging/1/podman", "unshare", "nsenter", "-t"]
+    assert ["-A", "OUTPUT", "-p", "tcp", "-d", "10.0.0.5", "--dport", "46605", "-j", "ACCEPT"] in [
+        c[c.index("iptables") + 1:] for c in commands]
+    assert not any("isn't enforced" in r.getMessage() for r in caplog.records)
+    ledger = [json.loads(l) for l in env.ledger_path.read_text().splitlines()]
+    assert "network_not_enforced" not in [l.get("event") for l in ledger]
+    assert sorted(l["name"] for l in ledger if l.get("event") == "docker_firewall" and l["closed"]) == [
+        "agent-1", "agent-2"]
+    # Public: the rules are removed
+    await env.set_network_policy(PUBLIC)
+    assert all(sb.net.mode == "public" for sb in kids)
+    # Rules that don't hold fail closed: the check from inside finds the internet still open
+    kids[0].leaky = True
+    with pytest.raises(RuntimeError, match="agent-1 network no-network"):
+        await env.set_network_policy(NO_NET)
+
+
 async def test_docker_explicit_ports_and_public_task_are_used_as_given(tmp_path, client, caplog):
     ports = {"8080/tcp": {"HostIp": "172.17.0.1", "HostPort": None}}
     env = make_env(tmp_path, n=2, backend="docker", backend_options={"ports": ports})
